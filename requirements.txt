@@ -5,6 +5,11 @@ librosa==0.11.0
 soundfile==0.13.1
 funasr_onnx==0.4.1
 jieba==0.42.1
+# app/sensevoice_vendor 的直接依赖（此前靠 funasr_onnx 传递安装，显式声明：
+# vendor 后语义上是本项目直接依赖，升级 funasr_onnx 不应连带断裂）
+sentencepiece>=0.2.0
+kaldi-native-fbank>=0.1.4
+pyyaml>=6.0
 
 # Volcengine BigASR 流式识别（backend == "volcengine" 时需要）
 websockets>=12.0
@@ -20,6 +25,10 @@ modelscope==1.30.0
 #     （app/media/silero_vad.onnx，~2 MB，Apache-2.0）。
 imageio-ffmpeg==0.6.0
 onnxruntime==1.26.0
+
+# URL 转写（`transcribe <视频网站链接>`）：以库方式 import 调用，下载分流音视频后
+# 用 imageio-ffmpeg 合并。不锁死版本——站点改版频繁，yt-dlp 迭代极快，需保持较新。
+yt-dlp>=2026.3.17
 
 # 说明：
 # - 切换为 ONNX 路线（onnxruntime）；如需 GPU/PyTorch，请安装 torch(+cu) 与 torchaudio。

@@ -7,6 +7,10 @@ Usage:
     .venv/Scripts/python.exe tools/sync_models_to_project.py
     .venv/Scripts/pyinstaller vocotype.spec
 
+    # 注意：本 spec 含中文诊断 print。在非 UTF-8 控制台（cp1252 等）下构建会因
+    # UnicodeEncodeError 中断；用 UTF-8 模式构建即可：
+    #     PYTHONUTF8=1 .venv/Scripts/python.exe -m PyInstaller vocotype.spec
+
 Output: dist/vocotype.exe (一个 ~200-300 MB 的单文件，运行时解压到 %TEMP%)
 
 模型打包策略：
@@ -63,7 +67,9 @@ for pkg in (
     datas += collect_data_files(pkg)
 
 # 动态加载的子模块（这些包习惯 importlib 按名加载，静态分析抓不到）
-for pkg in ("modelscope", "funasr_onnx", "numba"):
+# yt_dlp 按名动态加载 1800+ extractor，必须 collect_submodules 全量收集，
+# 否则冻结后运行报 ExtractorError/ModuleNotFoundError（已冒烟验证此法可行）。
+for pkg in ("modelscope", "funasr_onnx", "numba", "yt_dlp"):
     hiddenimports += collect_submodules(pkg)
 
 # llvmlite 的 native DLL

@@ -39,7 +39,7 @@ def parse_args() -> argparse.Namespace:
         "transcribe",
         help="Transcribe an audio/video file to .txt (one-shot, no hotkeys)",
     )
-    sub_tx.add_argument("input", help="Path to audio or video file")
+    sub_tx.add_argument("input", help="音视频文件路径 或 视频网站 URL（yt-dlp 支持的站点）")
     sub_tx.add_argument(
         "-o", "--output",
         default=None,
@@ -49,6 +49,11 @@ def parse_args() -> argparse.Namespace:
         "--config",
         default=argparse.SUPPRESS,
         help="Path to config JSON (overrides top-level --config)",
+    )
+    sub_tx.add_argument(
+        "--language",
+        default=None,
+        help="ASR language hint for SenseVoice: auto/zh/en/yue/ja/ko (default: auto)",
     )
 
     subparsers.add_parser(

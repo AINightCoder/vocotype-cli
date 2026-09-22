@@ -8,6 +8,7 @@ FunASR模型服务器
 import argparse
 import json
 import logging
+import re
 import traceback
 import signal
 import os
@@ -51,13 +52,17 @@ class FunASRServer:
         # 非空 hotword 触发上下文热词模式：换模型 + 换调用签名。
         self._hotword = (hotword or "").strip()
         self._asr_supports_hotword = False  # 模型加载后置位
+        # SenseVoice 模型加载成功后置位（vendor 去 torch 路径，调用签名不同）
+        self._is_sensevoice = False
 
         # 使用统一配置
         self.model_revision = MODEL_REVISION
         # 启用热词时把 ASR 模型 ID 切到 contextual 版；VAD/PUNC 不动。
-        asr_name = (
-            self._CONTEXTUAL_ASR_MODEL if self._hotword else MODELS["asr"]["name"]
-        )
+        # 但 SenseVoice 不支持热词：默认模型是 sensevoice 时不切换，
+        # 保持 SenseVoice 并在 _load_asr_model 里记 WARNING 忽略 hotword。
+        asr_name = MODELS["asr"]["name"]
+        if self._hotword and "sensevoice" not in str(asr_name).lower():
+            asr_name = self._CONTEXTUAL_ASR_MODEL
         self.model_names = {
             "asr": asr_name,
             "vad": MODELS["vad"]["name"],
@@ -130,9 +135,49 @@ class FunASRServer:
         """加载ASR模型"""
         try:
             model_name_lower = str(self.model_names["asr"]).lower()
-            
-            # 如果是 ONNX 模型，使用 funasr_onnx 专用加载器
-            if "onnx" in model_name_lower:
+
+            # 如果是 ONNX 模型，使用 funasr_onnx 专用加载器。
+            # SenseVoice 系列模型名不含 "onnx"，一并放行；它走 vendor 去 torch 包。
+            if "onnx" in model_name_lower or "sensevoice" in model_name_lower:
+                # SenseVoice：先于 funasr_onnx 的任何导入 return，
+                # 彻底绕开上游 __init__ 的 torch 连坐（见迁移方案 §2.9）。
+                if "sensevoice" in model_name_lower:
+                    if self._hotword:
+                        logger.warning(
+                            "SenseVoice 不支持热词，忽略 hotword 配置: %s",
+                            self._hotword[:50],
+                        )
+                    from app.sensevoice_vendor import SenseVoiceSmall
+
+                    logger.info(
+                        "开始加载ASR SenseVoice ONNX模型: %s", self.model_names["asr"]
+                    )
+                    try:
+                        model_dir = get_model_cache_path(
+                            self.model_names["asr"], self.model_revision
+                        )
+                    except Exception as e:
+                        logger.error("下载 ASR ONNX 模型失败: %s", e)
+                        return False
+
+                    quant_file = os.path.join(model_dir, "model_quant.onnx")
+                    base_file = os.path.join(model_dir, "model.onnx")
+                    use_quantize = os.path.exists(quant_file)
+                    if not use_quantize and not os.path.exists(base_file):
+                        logger.error("ASR 模型目录缺少 model.onnx: %s", model_dir)
+                        return False
+
+                    num_threads = int(os.environ.get("OMP_NUM_THREADS", "8"))
+                    self.asr_model = SenseVoiceSmall(
+                        str(model_dir),
+                        batch_size=1,
+                        quantize=use_quantize,
+                        intra_op_num_threads=num_threads,
+                    )
+                    self._is_sensevoice = True
+                    logger.info("ASR SenseVoice ONNX模型加载完成 (vendor 去torch版)")
+                    return True
+
                 from funasr_onnx.paraformer_bin import Paraformer
 
                 # 热词模式：用 ContextualParaformer（基础 Paraformer 的子类，多一个 model_eb 嵌入网络）。
@@ -338,19 +383,29 @@ class FunASRServer:
             logger.info("正在并行初始化FunASR模型...")
             start_time = time.time()
 
-            # 预导入 funasr_onnx 子模块，避免多线程导入导致的 ModuleLock 死锁
+            asr_is_sensevoice = "sensevoice" in str(self.model_names.get("asr", "")).lower()
+
+            # 预导入 funasr_onnx 子模块，避免多线程导入导致的 ModuleLock 死锁。
+            # SenseVoice 模式完全不碰 funasr_onnx（vendor 包独立），跳过预导入。
             try:
                 import importlib
                 pre_modules = (
-                    "funasr_onnx.utils.utils",
-                    "funasr_onnx.utils.frontend",
-                    "funasr_onnx.paraformer_bin",
-                    "funasr_onnx.vad_bin",
-                    "funasr_onnx.punc_bin",
+                    ()
+                    if asr_is_sensevoice
+                    else (
+                        "funasr_onnx.utils.utils",
+                        "funasr_onnx.utils.frontend",
+                        "funasr_onnx.paraformer_bin",
+                        "funasr_onnx.vad_bin",
+                        "funasr_onnx.punc_bin",
+                    )
                 )
                 for m in pre_modules:
                     importlib.import_module(m)
-                logger.info("funasr_onnx 模块预导入完成")
+                if pre_modules:
+                    logger.info("funasr_onnx 模块预导入完成")
+                else:
+                    logger.info("SenseVoice 模式：跳过 funasr_onnx 预导入")
             except Exception as pre_e:
                 logger.warning("funasr_onnx 预导入失败: %s", str(pre_e))
 
@@ -366,7 +421,14 @@ class FunASRServer:
 
             # 根据开关决定是否加载 VAD / PUNC（默认启用）
             load_vad = os.environ.get("FUNASR_USE_VAD", "false").lower() not in ("0", "false", "no")
-            load_punc = os.environ.get("FUNASR_USE_PUNC", "true").lower() not in ("0", "false", "no")
+            # punc 默认仅 paraformer 需要（SenseVoice 原生带标点，不加载省 ~270MB 内存）。
+            # ASR 线程此刻未跑完，用模型名同步判断（与 _load_asr_model 置位逻辑一致）。
+            env_punc_load = os.environ.get("FUNASR_USE_PUNC")
+            load_punc = (
+                env_punc_load.lower() not in ("0", "false", "no")
+                if env_punc_load is not None
+                else not asr_is_sensevoice
+            )
 
             # 创建并启动线程（ASR 必须，VAD/PUNC 可选）
             threads = [
@@ -461,13 +523,24 @@ class FunASRServer:
             logger.info(f"开始转录音频文件: {audio_path}")
 
             # 设置默认选项
+            env_punc = os.environ.get("FUNASR_USE_PUNC")
             default_options = {
                 "batch_size_s": 60,
                 "hotword": "",
-                # 默认启用 VAD / PUNC，可在外部通过选项或环境变量关闭
+                # 默认启用 VAD，可在外部通过选项或环境变量关闭
                 "use_vad": os.environ.get("FUNASR_USE_VAD", "false").lower() not in ("0", "false", "no"),
-                "use_punc": os.environ.get("FUNASR_USE_PUNC", "true").lower() not in ("0", "false", "no"),
-                "language": "zh",
+                # punc（CT-Transformer 二次标点）默认按模型分派：
+                # SenseVoice 原生输出已带标点（textnorm=withitn）→ 默认关；
+                # paraformer 无标点 → 默认开。环境变量显式给值时优先。
+                "use_punc": (
+                    env_punc.lower() not in ("0", "false", "no")
+                    if env_punc is not None
+                    else not self._is_sensevoice
+                ),
+                # SenseVoice 五语自动判别；paraformer 路径忽略此参数
+                "language": "auto",
+                # SenseVoice 文本规范化：withitn=模型原生标点+ITN（标点硬需求）
+                "textnorm": "withitn",
             }
 
             if options:
@@ -482,7 +555,15 @@ class FunASRServer:
                 logger.warning("use_vad=True 但VAD模型未加载，跳过VAD处理")
 
             # 执行ASR识别（根据模型类型使用不同接口）
-            if hasattr(self.asr_model, "generate"):
+            if self._is_sensevoice:
+                # SenseVoice：language 可选 auto/zh/en/yue/ja/ko；
+                # textnorm=withitn 时输出自带标点，无需 CT-Transformer
+                asr_result = self.asr_model(
+                    [audio_path],
+                    language=default_options.get("language", "auto"),
+                    textnorm=default_options.get("textnorm", "withitn"),
+                )
+            elif hasattr(self.asr_model, "generate"):
                 # PyTorch 模型使用 generate 方法
                 asr_result = self.asr_model.generate(
                     input=audio_path,
@@ -517,6 +598,21 @@ class FunASRServer:
             else:
                 raw_text = str(asr_result)
 
+            # SenseVoice：原始输出带 <|zh|><|NEUTRAL|><|Speech|><|withitn|> 等标签。
+            # 必须先抓语种再 postprocess——rich_transcription_postprocess 会把
+            # 语种标签统一替换成 <|lang|> 后 split 丢弃，事后无从得知（§2.8）。
+            detected_lang = ""
+            if self._is_sensevoice:
+                m = re.search(r"<\|(zh|en|yue|ja|ko|nospeech)\|>", raw_text)
+                if m:
+                    detected_lang = m.group(1)
+                from app.sensevoice_vendor import rich_transcription_postprocess
+
+                try:
+                    raw_text = rich_transcription_postprocess(raw_text)
+                except Exception as e:
+                    logger.warning(f"SenseVoice 后处理失败，保留原始输出: {e}")
+
             logger.info(f"ASR识别完成，原始文本: {raw_text[:100]}...")
 
             # 使用标点恢复（ONNX 的 CT_Transformer 直接调用）
@@ -546,7 +642,9 @@ class FunASRServer:
                     else 0.0
                 ),
                 "duration": duration,
-                "language": "zh-CN",
+                "language": (
+                    (detected_lang or "auto") if self._is_sensevoice else "zh-CN"
+                ),
                 "model_type": (
                     "onnx" if "onnx" in str(self.model_names.get("asr", "")).lower() else "pytorch"
                 ),

@@ -183,6 +183,8 @@ def segment_speech(
             gap_ms=merge_gap_ms,
         )
 
+    raw = _hard_split_long_segments(raw, sample_rate, max_s=merge_max_s)
+
     return [
         VADSegment(
             start_s=round(s["start"] / sample_rate, 3),
@@ -191,6 +193,39 @@ def segment_speech(
         )
         for s in raw
     ]
+
+
+def _hard_split_long_segments(
+    segments: List[dict],
+    sample_rate: int,
+    max_s: float,
+    min_tail_s: float = 0.3,
+) -> List[dict]:
+    """对超过 max_s 的段顺切（连续独白兜底）。
+
+    上游 _merge_short_segments 只合并不切分，一段不停顿的连续语音会原样
+    通过；下游 SenseVoiceSmall 建议单段 ≤30s（与 merge_max_s 同值），
+    超长段在此按 max_s 顺切。切出的尾段过短（纯静音/残响）直接丢弃，
+    但保证任何原段至少保留一段输出。
+    """
+    hard_limit = int(max_s * sample_rate)
+    min_tail = int(min_tail_s * sample_rate)
+    out: List[dict] = []
+    for s in segments:
+        dur = s["end"] - s["start"]
+        if dur <= hard_limit or hard_limit <= 0:
+            out.append(s)
+            continue
+        n_cuts = 0
+        for cut in range(s["start"], s["end"], hard_limit):
+            seg_end = min(cut + hard_limit, s["end"])
+            is_last_cut = cut + hard_limit >= s["end"]
+            # 末尾残段过短则丢弃（除非该段被切得只剩它）
+            if is_last_cut and (seg_end - cut) < min_tail and n_cuts > 0:
+                break
+            out.append({"start": cut, "end": seg_end})
+            n_cuts += 1
+    return out
 
 
 def _merge_short_segments(

@@ -17,6 +17,8 @@ from app.media import (
     SUPPORTED_EXTENSIONS,
     UnsupportedFormatError,
     decode_to_pcm16,
+    download_url,
+    is_url,
     segment_speech,
     SileroVAD,
 )
@@ -26,18 +28,53 @@ from app.transcribe import TranscriptionWorker
 logger = logging.getLogger(__name__)
 
 
+def _resolve_output_dir() -> Path:
+    """URL 输入无 sidecar 落点时的默认输出目录。
+
+    冻结 exe → exe 同目录 output/（不是 PyInstaller 临时解压目录 _MEIPASS）；
+    开发态 → 当前工作目录 output/。
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent / "output"
+    return Path.cwd() / "output"
+
+
 def run(args: argparse.Namespace) -> int:
     """子命令入口；返回进程退出码。"""
     config = load_config(args.config)
+    # --language 覆盖 config 的 asr.language（仅 SenseVoice 路径消费）
+    if getattr(args, "language", None):
+        config.setdefault("asr", {})["language"] = args.language
     log_dir = ensure_logging_dir(config)
     setup_logging(level=config["logging"].get("level", "INFO"), log_dir=log_dir)
 
-    input_path = Path(args.input).expanduser().resolve()
-    output_path = (
-        Path(args.output).expanduser().resolve()
-        if args.output
-        else input_path.with_suffix(".txt")
-    )
+    # 0) 输入分发：URL 先下载成本地文件，本地文件直接用
+    cleanup_media = False
+    if is_url(args.input):
+        if args.output:
+            output_path = Path(args.output).expanduser().resolve()
+            media_dir = output_path.parent
+        else:
+            media_dir = _resolve_output_dir()
+            output_path = None  # 下载拿到 slug 后再定
+        print(f"[下载] {args.input} ...", flush=True)
+        t_dl = time.time()
+        try:
+            input_path = download_url(args.input, media_dir)
+        except RuntimeError as exc:
+            print(f"下载失败: {exc}", file=sys.stderr)
+            return 4
+        cleanup_media = True
+        print(f"      下载完成 {input_path.name}，耗时 {time.time()-t_dl:.1f}s", flush=True)
+        if output_path is None:
+            output_path = input_path.with_name(input_path.stem + ".txt")
+    else:
+        input_path = Path(args.input).expanduser().resolve()
+        output_path = (
+            Path(args.output).expanduser().resolve()
+            if args.output
+            else input_path.with_suffix(".txt")
+        )
 
     # 1) 解码
     print(f"[1/3] 解码 {input_path.name} ...", flush=True)
@@ -110,6 +147,17 @@ def run(args: argparse.Namespace) -> int:
     output_path.write_text(full_text, encoding="utf-8")
 
     total_dt = time.time() - asr_t0
+
+    # URL 下载的中间媒体文件转写完即删，output/ 只留干净的 .txt
+    if cleanup_media:
+        try:
+            input_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("删除中间媒体失败: %s", exc)
+
+    # 全文打印到 stdout（结果立即可读可复制）
+    print("\n----- 转写结果 -----", flush=True)
+    print(full_text, flush=True)
     print(
         f"\n完成: {output_path}",
         f"  字符数: {len(full_text)}",

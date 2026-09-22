@@ -30,8 +30,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "backend": "funasr",
     "asr": {
         "use_vad": False,
-        "use_punc": True,
-        "language": "zh",
+        # CT-Transformer 二次标点（仅对 paraformer 有意义；SenseVoice 原生带
+        # 标点，叠加会造成双重标点）。若用 FUNASR_ASR_MODEL 切回 paraformer
+        # 需手动置 true。
+        "use_punc": False,
+        # SenseVoice 语种：auto/zh/en/yue/ja/ko（paraformer 路径忽略）
+        "language": "auto",
+        # SenseVoice 文本规范化：withitn=原生标点+ITN / woitn=裸文本
+        "textnorm": "withitn",
         "hotword": "",
         "batch_size_s": 60.0,
     },
