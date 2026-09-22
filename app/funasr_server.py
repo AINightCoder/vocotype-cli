@@ -599,19 +599,15 @@ class FunASRServer:
                 raw_text = str(asr_result)
 
             # SenseVoice：原始输出带 <|zh|><|NEUTRAL|><|Speech|><|withitn|> 等标签。
-            # 必须先抓语种再 postprocess——rich_transcription_postprocess 会把
-            # 语种标签统一替换成 <|lang|> 后 split 丢弃，事后无从得知（§2.8）。
+            # 必须先抓语种再剥标签。不用 rich_transcription_postprocess——它会把
+            # 情绪/事件标签渲染成 emoji（<|HAPPY|>→😊、<|Applause|>→👏 等），
+            # 对"转文字"场景是噪音；这里只剥标签，标点已在 withitn 输出内联。
             detected_lang = ""
             if self._is_sensevoice:
                 m = re.search(r"<\|(zh|en|yue|ja|ko|nospeech)\|>", raw_text)
                 if m:
                     detected_lang = m.group(1)
-                from app.sensevoice_vendor import rich_transcription_postprocess
-
-                try:
-                    raw_text = rich_transcription_postprocess(raw_text)
-                except Exception as e:
-                    logger.warning(f"SenseVoice 后处理失败，保留原始输出: {e}")
+                raw_text = re.sub(r"<\|[^|]*\|>", "", raw_text).strip()
 
             logger.info(f"ASR识别完成，原始文本: {raw_text[:100]}...")
 
@@ -646,7 +642,12 @@ class FunASRServer:
                     (detected_lang or "auto") if self._is_sensevoice else "zh-CN"
                 ),
                 "model_type": (
-                    "onnx" if "onnx" in str(self.model_names.get("asr", "")).lower() else "pytorch"
+                    "onnx"
+                    if (
+                        "onnx" in str(self.model_names.get("asr", "")).lower()
+                        or "sensevoice" in str(self.model_names.get("asr", "")).lower()
+                    )
+                    else "pytorch"
                 ),
                 "models": self.model_names,
             }

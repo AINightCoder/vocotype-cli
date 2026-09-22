@@ -1,7 +1,8 @@
 # SenseVoiceSmall 换装方案：中英双语本地 ASR
 
 > 状态：**已实施完成**（2026-10）。实施过程记录见文末「§8 实施记录」。
-> 全部成功标准达成：oracle 逐字一致、中英五语可用带标点、exe 881MB→406MB、无 torch 二进制。
+> 成功标准：oracle 逐字一致、中英五语可用带标点、无 torch 二进制均达成；
+> 体积 405.7MB 超估算 400MB 约 1.4%（瘦身目标 881→406 已达成，见 §8.5）。
 
 ## 1. 背景与目标
 
@@ -251,6 +252,12 @@ spec 无需改动（models/ 整目录自动收）。删 contextual 双份 + 视�
    非 torch 二进制（`torch_cpu.dll` 无命中）。
 6. 交付：新 exe 已替换 skill 目录 `vocotype.exe`，旧版备份 `vocotype.exe.paraformer.bak`；
    skill `SKILL.md` 已同步（五语、标点来源、维护说明）。
+7. **emoji 缺陷（评审发现，已修）**：`rich_transcription_postprocess` 会把情绪/事件标签
+   渲染成 emoji（`<|HAPPY|>`→😊、`<|Applause|>`→👏、`<|Laughter|>`→😀 等），
+   按 VAD 段逐段调用时，带 BGM/笑声的长视频会往 .txt/剪贴板撒进几十上百个 emoji。
+   修复：改用一行 `re.sub(r"<\|[^|]*\|>", "", raw_text).strip()` 剥标签（withitn 标点已
+   内联，无需上游 419 行 postprocess_utils.py），顺带绕开其 `replace("The.", " ")` 的
+   英文正文 hack。`model_type` 判据同步补 sensevoice（原误报 pytorch）。
 
 ### 遗留可选项（非阻塞）
 - funasr_onnx 代码仍随包分发（paraformer 回退路径的 import 残留），模型文件已删故回退
